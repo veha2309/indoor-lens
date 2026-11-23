@@ -50,15 +50,23 @@ final class IndoorDetector implements AutoCloseable {
     }
 
     List<Findings.ObjectHit> detect(Bitmap frame) throws OrtException {
-        return detect(frame, 0f, false);
+        return detect(frame, 0f, 0f);
     }
 
     List<Findings.ObjectHit> detectDoors(Bitmap frame) throws OrtException {
         // Give narrow door panels more input pixels on the small model.
-        return detect(frame, .85f, true);
+        return detect(frame, .85f, .36f);
     }
 
-    private List<Findings.ObjectHit> detect(Bitmap frame, float stretch, boolean doorsOnly) throws OrtException {
+    List<Findings.ObjectHit> doorCandidates(Bitmap frame, float stretch) throws OrtException {
+        return detect(frame, stretch, .22f);
+    }
+
+    List<Findings.ObjectHit> checkUprightDoor(Bitmap frame) throws OrtException {
+        return detect(frame,.5f,.26f);
+    }
+
+    private List<Findings.ObjectHit> detect(Bitmap frame, float stretch, float doorMinimum) throws OrtException {
         float scale = (float) side / Math.max(frame.getWidth(), frame.getHeight());
         int w = Math.round(scale * frame.getWidth() * (1 - stretch) + side * stretch);
         int h = Math.round(scale * frame.getHeight() * (1 - stretch) + side * stretch);
@@ -76,7 +84,7 @@ final class IndoorDetector implements AutoCloseable {
         try (var tensor = OnnxTensor.createTensor(env, rgb, new long[]{1, 3, side, side});
              var result = session.run(Collections.singletonMap("images", tensor))) {
             var prediction = ((float[][][]) result.get(0).getValue())[0];
-            return doorsOnly ? Findings.decodeDoors(prediction, x, y, w, h)
+            return doorMinimum>0 ? Findings.decodeDoors(prediction, x, y, w, h, doorMinimum)
                 : Findings.decode(prediction, x, y, w, h);
         }
     }

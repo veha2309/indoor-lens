@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 final class Findings {
     static final int MAX_OBJECTS = 12;
@@ -49,11 +50,28 @@ final class Findings {
         String displayLabel() { return tentative ? "Possible door" : label; }
     }
     record TextHit(String text, Box box) {}
-    record Scene(List<ObjectHit> objects, List<TextHit> text, boolean objectsOk, boolean ocrOk) {}
-    record NumberedDoor(int number, ObjectHit hit, String sign) {
-        String name() { return "Door " + number; }
+    /** Matching supplies identity only. Detector objects and their geometry stay intact. */
+    static Scene labelDoors(Scene scene, java.util.function.Function<ObjectHit, String> recognize) {
+        var names = new HashMap<ObjectHit, String>();
+        for (var hit : scene.objects()) {
+            if (!hit.isDoor() || hit.held()) continue;
+            String name = recognize.apply(hit);
+            if (name != null && !name.isBlank()) names.put(hit, name);
+        }
+        return new Scene(scene.objects(), scene.text(), scene.objectsOk(), scene.ocrOk(), names);
+    }
+
+    record Scene(List<ObjectHit> objects, List<TextHit> text, boolean objectsOk, boolean ocrOk,
+                 Map<ObjectHit, String> savedNames) {
+        Scene(List<ObjectHit> objects, List<TextHit> text, boolean objectsOk, boolean ocrOk) {
+            this(objects, text, objectsOk, ocrOk, java.util.Collections.emptyMap());
+        }
+    }
+    record NumberedDoor(int number, ObjectHit hit, String sign, String savedName) {
+        String name() { return savedName.isEmpty() ? (number > 0 ? "Door " + number : "Door") : savedName; }
+        String possibleName() { return number > 0 ? "Possible door " + number : "Possible door"; }
         String overlayLabel() {
-            return (hit.tentative() ? "Possible door " + number : name())
+            return (savedName.isEmpty() && hit.tentative() ? possibleName() : name())
                 + (sign.isEmpty() ? "" : " · " + sign);
         }
     }
@@ -63,7 +81,11 @@ final class Findings {
     }
 
     static List<ObjectHit> decodeDoors(float[][] output, float padX, float padY, float width, float height) {
-        return decode(output, padX, padY, width, height, DOOR_LABELS, .36f);
+        return decodeDoors(output,padX,padY,width,height,.36f);
+    }
+
+    static List<ObjectHit> decodeDoors(float[][] output,float padX,float padY,float width,float height,float minimum) {
+        return decode(output,padX,padY,width,height,DOOR_LABELS,minimum);
     }
 
     private static List<ObjectHit> decode(float[][] output, float padX, float padY, float width, float height,
@@ -76,13 +98,16 @@ final class Findings {
                 if (output[c + 4][i] > output[best + 4][i]) best = c;
             }
             float score = output[best + 4][i];
-            if (labels[best] == null || !(score >= minimumScore)) continue;
+            boolean navigationDoor = labels == LABELS && "Door".equals(labels[best]);
+            float threshold = navigationDoor ? .30f : minimumScore;
+            if (labels[best] == null || !(score >= threshold)) continue;
             float x = output[0][i] - padX, y = output[1][i] - padY;
             float w = output[2][i] / 2, h = output[3][i] / 2;
             Box box = new Box(clip((x - w) / width), clip((y - h) / height),
                 clip((x + w) / width), clip((y + h) / height));
             if (box.width() > .015f && box.height() > .015f) {
-                candidates.add(new ObjectHit(labels[best], score, box));
+                candidates.add(new ObjectHit(labels[best], score, box, false,
+                    navigationDoor && score < minimumScore));
             }
         }
         return selectObjects(candidates);
@@ -148,9 +173,46 @@ final class Findings {
         return new ArrayList<>(results.subList(0, Math.min(MAX_OBJECTS, results.size())));
     }
 
+    static boolean isElevation(ObjectHit hit) {
+        return "Stairs".equals(hit.label()) || "Ramp".equals(hit.label());
+    }
+
+    static List<ObjectHit> recoverDoorCandidates(List<ObjectHit> main, List<ObjectHit> standard,
+            List<ObjectHit> alternate, int width, int height) {
+        var recovered = new ArrayList<ObjectHit>();
+        for (var candidate : alternate) {
+            var box = candidate.box();
+            if (box.height() < .16f || box.height()*height < 1.55f*box.width()*width) continue;
+            boolean agreesWithMain = main.stream().anyMatch(hit -> hit.isDoor()
+                && hit.box().iou(box)>=.62f);
+            boolean agreesAcrossShapes = standard.stream().anyMatch(hit -> hit.box().iou(box)>=.65f
+                && Math.max(hit.score(),candidate.score())>=.27f);
+            if (candidate.score()>=.46f || agreesWithMain || agreesAcrossShapes) recovered.add(candidate);
+        }
+        return recovered;
+    }
+
+    static boolean uprightElevation(ObjectHit hit,int width,int height) {
+        return isElevation(hit) && hit.box().height()*height > 1.7f*hit.box().width()*width;
+    }
+
+    static List<ObjectHit> resolveDoorConflicts(List<ObjectHit> hits, int frameWidth, int frameHeight) {
+        var result = new ArrayList<ObjectHit>();
+        for (var hit : hits) {
+            if (uprightElevation(hit,frameWidth,frameHeight) && hits.stream().anyMatch(door -> door.isDoor()
+                    && door.box().iou(hit.box()) >= .52f)) continue;
+            result.add(hit);
+        }
+        return result;
+    }
+
     static List<String> otherObjectCounts(Scene scene) {
+        return otherObjectCounts(scene.objects());
+    }
+
+    private static List<String> otherObjectCounts(List<ObjectHit> objects) {
         var counts = new LinkedHashMap<String, Integer>();
-        for (var hit : scene.objects()) {
+        for (var hit : objects) {
             if (!hit.isDoor()) counts.merge(hit.label(), 1, Integer::sum);
         }
         var labels = new ArrayList<String>();
@@ -197,20 +259,74 @@ final class Findings {
 
     static String spokenSummary(Scene scene) {
         var nearby = nearbyText(scene);
-        var phrases = new ArrayList<String>();
-        var otherObjects = otherObjectCounts(scene);
-        for (var door : numberedDoors(scene, nearby)) {
-            float x = door.hit().box().x();
-            String direction = x < .38f ? "on the left" : x > .62f ? "on the right" : "in the center";
-            String status = door.hit().held() ? " last seen " : " ";
-            String name = door.hit().tentative() ? "Possible door " + door.number() : door.name();
-            phrases.add(name + status + direction);
-            if (!door.sign().isEmpty()) phrases.add("Label reads " + door.sign());
+        return spokenSummary(scene, numberedDoors(scene, nearby), false, (box, held) -> box);
+    }
+
+    static String spokenSummary(Scene scene, List<NumberedDoor> doors, boolean textPending,
+                                BiFunction<Box, Boolean, Box> project) {
+        return spokenSummary(scene, doors, textPending, true, project);
+    }
+
+    static String spokenObjects(Scene scene, List<NumberedDoor> doors, BiFunction<Box, Boolean, Box> project) {
+        return spokenSummary(scene, doors, false, false, project);
+    }
+
+    private static String spokenSummary(Scene scene, List<NumberedDoor> doors, boolean textPending,
+                                        boolean includeText, BiFunction<Box, Boolean, Box> project) {
+        var currentDoors = new ArrayList<String>();
+        var uncertainDoors = new ArrayList<String>();
+        for (var door : doors) {
+            var hit = door.hit();
+            var box = project.apply(hit.box(), hit.held());
+            if (!inView(box)) continue;
+            String direction = direction(box);
+            if (hit.held() || hit.tentative()) {
+                String name = hit.tentative() ? door.possibleName() : door.name();
+                uncertainDoors.add(name + (hit.held() ? " last seen " : " ") + direction);
+                continue;
+            }
+            currentDoors.add(door.name() + " " + direction);
+            if (includeText && !door.sign().isEmpty()) currentDoors.add("Sign reads " + door.sign());
         }
-        if (!otherObjects.isEmpty()) phrases.add("Also in view: " + String.join(", ", otherObjects));
-        String otherText = readText(scene.text(), nearby, null);
+        var phrases = new ArrayList<>(currentDoors);
+        var otherHits = new ArrayList<ObjectHit>();
+        for (var hit : scene.objects()) {
+            if (hit.isDoor() || hit.held()) continue;
+            var box = project.apply(hit.box(), false);
+            if (!inView(box)) continue;
+            if (isElevation(hit)) {
+                phrases.add("Possible " + hit.label().toLowerCase(java.util.Locale.ROOT) + " " + direction(box));
+            } else {
+                otherHits.add(hit);
+            }
+        }
+        phrases.addAll(uncertainDoors);
+        var otherObjects = otherObjectCounts(otherHits);
+        if (!otherObjects.isEmpty()) phrases.add("Other objects in view, " + String.join(", ", otherObjects));
+        if (phrases.isEmpty()) {
+            phrases.add(scene.objectsOk() ? "No clear objects in view" : "Object scan unavailable");
+        }
+        if (!includeText) return String.join(". ", phrases) + ".";
+        var visibleText = new ArrayList<TextHit>();
+        for (var hit : scene.text()) {
+            if (inView(project.apply(hit.box(), false))) visibleText.add(hit);
+        }
+        String otherText = readText(visibleText, nearbyText(scene), null);
         if (!otherText.isEmpty()) phrases.add("Text in view reads " + otherText);
-        return phrases.isEmpty() ? "" : String.join(". ", phrases) + ".";
+        else if (textPending) phrases.add("Checking for text");
+        else if (!scene.ocrOk()) phrases.add("Text scan unavailable");
+        return String.join(". ", phrases) + ".";
+    }
+
+    static boolean inView(Box box) {
+        return box != null && box.right() > 0 && box.left() < 1 && box.bottom() > 0 && box.top() < 1;
+    }
+
+    static String direction(Box box) {
+        float x = (clip(box.left()) + clip(box.right())) / 2;
+        if (x < .38f) return "on the left";
+        if (x > .62f) return "on the right";
+        return "in the center";
     }
 
     static List<NumberedDoor> numberedDoors(Scene scene, Map<TextHit, ObjectHit> nearby) {
@@ -222,7 +338,8 @@ final class Findings {
             .thenComparingDouble(hit -> hit.box().top()));
         var numbered = new ArrayList<NumberedDoor>();
         for (var door : visible) {
-            numbered.add(new NumberedDoor(numbered.size() + 1, door, readText(scene.text(), nearby, door)));
+            numbered.add(new NumberedDoor(numbered.size() + 1, door, readText(scene.text(), nearby, door),
+                scene.savedNames().getOrDefault(door, "")));
         }
         return numbered;
     }

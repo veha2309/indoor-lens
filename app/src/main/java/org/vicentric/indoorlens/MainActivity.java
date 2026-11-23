@@ -1,6 +1,8 @@
 package org.vicentric.indoorlens;
 
 import android.Manifest;
+import android.app.AlertDialog;
+import android.graphics.Bitmap;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
@@ -14,17 +16,21 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 import android.text.TextPaint;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.MotionEvent;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.Space;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.EditText;
+import android.widget.ImageView;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.camera.core.CameraSelector;
@@ -33,6 +39,9 @@ import androidx.camera.core.Preview;
 import androidx.camera.core.UseCaseGroup;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
+import androidx.core.view.AccessibilityDelegateCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -43,19 +52,49 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends ComponentActivity {
     private static final int BG = 0xff101917, CARD = 0xff1c2b26, MINT = 0xffa7f0cc;
     private static final int INK = 0xfff3faf6, MUTED = 0xffb5c8bf, AMBER = 0xffffdc99;
+    private static final long RESULT_TIMEOUT_MS = 5500;
+    private static final long FIND_TIMEOUT_MS = 4000;
+    private static final long SIGN_TIMEOUT_MS = 5500;
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService previewWorker = Executors.newSingleThreadExecutor();
+    private PreviewMotion previewMotion;
+    private PreviewMotion.Sample sceneMotion;
+    private final DoorIdentities doorIdentities = new DoorIdentities();
+    private List<Findings.NumberedDoor> spokenDoors = Collections.emptyList();
+    private ScanSession scanSession;
+    private Button shareLogs;
+    private record ScanSession(long startedAt, SessionLog log) {
+        void add(String event) { log.add(SystemClock.elapsedRealtime() - startedAt, event); }
+    }
+    private record DoorRequest(boolean sign, long startedAt, long deadline) {
+        String action() { return sign ? "read_sign" : "find_door"; }
+    }
+    private record DoorSpeech(String id, DoorRequest command, ScanSession session) {}
+    private volatile DoorRequest doorRequest;
+    private volatile DoorSpeech doorSpeech;
+    // Owned by the analysis worker.
+    private DoorRequest analyzedRequest;
+    private int requestFrames;
+    private long lastSearchFallback;
+    private boolean signProcessed;
+    private DoorSearch.Candidate searchCandidate;
+    private String doorResponse = "";
+    private final Runnable doorTimeout = this::onDoorTimeout;
     private volatile int generation;
-    private CameraScanner scanner; // accessed only by worker
+    private volatile CameraScanner scanner; // only the analysis worker mutates it
+    private DoorLibrary doorLibrary; // accessed only by worker
     private boolean requested, active, speechReady;
     private TextToSpeech speech;
     private PreviewView preview;
     private ScannerOverlay overlay;
     private TextView badge, headline, objects, text;
-    private Button camera, read;
+    private Button camera, read, findDoor, readSign, howFar;
     private ProcessCameraProvider provider;
     private ImageAnalysis analysis;
     private Findings.Scene scene;
+    private long sceneCapturedAt;
     private long displayedAt;
+    private long distanceRequestedAt;
     private final Runnable expire = () -> {
         if (active && scene != null) showWaiting("Waiting for a fresh scan…");
     };
@@ -68,10 +107,31 @@ public final class MainActivity extends ComponentActivity {
                 camera.setText("Allow camera");
             }
         });
+    private final androidx.activity.result.ActivityResultLauncher<Intent> distance = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), result -> {
+            var data = result.getData();
+            if (result.getResultCode() != RESULT_OK || data == null) {
+                if (scanSession != null) scanSession.add("door_action=distance outcome=cancelled");
+                return;
+            }
+            var response = data.getStringExtra(DistanceActivity.RESPONSE);
+            if (response == null) return;
+            doorResponse = response;
+            showDoorStatus();
+            if (!speak(response, "door_distance")) Toast.makeText(this, response, Toast.LENGTH_LONG).show();
+            if (scanSession != null) scanSession.add("door_action=distance outcome="
+                + data.getStringExtra(DistanceActivity.OUTCOME)
+                + " response_ms=" + (SystemClock.elapsedRealtime() - distanceRequestedAt)
+                + " distance_mm=" + data.getIntExtra(DistanceActivity.MILLIMETERS, 0)
+                + " tracking=" + data.getBooleanExtra("tracking", false)
+                + " depth=" + data.getBooleanExtra("depth", false)
+                + " " + data.getStringExtra(DistanceActivity.DIAGNOSTICS));
+        });
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         requested = state != null ? state.getBoolean("scan") : hasCamera();
+        if (state != null) distanceRequestedAt = state.getLong("distance_requested");
         buildScreen();
         speech = new TextToSpeech(this, status -> runOnUiThread(() -> {
             if (isDestroyed() || status != TextToSpeech.SUCCESS || speech == null) return;
@@ -85,10 +145,22 @@ public final class MainActivity extends ComponentActivity {
                         || v.getLocale().equals(Locale.getDefault()) ? 0 : 1));
             speechReady = offline.isPresent() && speech.setVoice(offline.get()) == TextToSpeech.SUCCESS;
         }));
+        speech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) {
+                var event = doorSpeech;
+                if (event != null && event.id().equals(id)) {
+                    event.session().add("door_action=" + event.command().action() + " stage=speech_started"
+                        + " speech_start_ms=" + (SystemClock.elapsedRealtime() - event.command().startedAt()));
+                }
+            }
+            @Override public void onDone(String id) {}
+            @Override public void onError(String id) {}
+        });
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putBoolean("scan", requested);
+        out.putLong("distance_requested", distanceRequestedAt);
         super.onSaveInstanceState(out);
     }
 
@@ -104,7 +176,9 @@ public final class MainActivity extends ComponentActivity {
     }
 
     @Override protected void onDestroy() {
+        worker.execute(() -> { if (doorLibrary != null) doorLibrary.close(); });
         worker.shutdown();
+        previewWorker.shutdown();
         if (speech != null) speech.shutdown();
         super.onDestroy();
     }
@@ -130,17 +204,26 @@ public final class MainActivity extends ComponentActivity {
             return;
         }
         requested = true;
+        scanSession = null;
         startCamera();
     }
 
     private void startCamera() {
         if (active || isDestroyed()) return;
+        if (scanSession == null) {
+            scanSession = new ScanSession(SystemClock.elapsedRealtime(), new SessionLog());
+            scanSession.add("session_started mode=camera device=" + android.os.Build.MODEL
+                + " android_api=" + android.os.Build.VERSION.SDK_INT);
+        }
+        var diagnostics = scanSession;
+        diagnostics.add("camera_started");
+        shareLogs.setEnabled(true);
         active = true;
         int token = ++generation;
         badge.setText("●  LIVE");
         badge.setTextColor(MINT);
         camera.setText("Pause camera");
-        showWaiting("Looking for doors, objects and text…");
+        showWaiting("Looking for doors and objects…");
         preview.post(() -> {
             if (generation != token) return;
             var future = ProcessCameraProvider.getInstance(this);
@@ -160,18 +243,87 @@ public final class MainActivity extends ComponentActivity {
                                 androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
                             .build())
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
-                    analysis.setAnalyzer(worker, image -> {
+                    var motion = new PreviewMotion();
+                    previewMotion = motion;
+                    var analyzing = new java.util.concurrent.atomic.AtomicBoolean();
+                    analysis.setAnalyzer(previewWorker, image -> {
                         try {
                             if (token != generation) return;
-                            if (scanner == null) scanner = new CameraScanner(this);
-                            scanner.analyze(image, (result, textPending) -> runOnUiThread(() -> {
-                                if (token == generation) render(result, textPending);
-                            }));
-                        } catch (Exception e) {
-                            android.util.Log.e("IndoorLens", "Camera analysis failed", e);
-                            runOnUiThread(() -> {
-                                if (token == generation) cameraError("Scan failed. Try starting the camera again.");
-                            });
+                            long capturedAt = SystemClock.elapsedRealtime();
+                            var existing = scanner;
+                            var command = doorRequest;
+                            boolean focused = command != null && capturedAt <= command.deadline();
+                            boolean scan = (focused || existing == null || existing.ready(capturedAt))
+                                && analyzing.compareAndSet(false, true);
+                            try {
+                                motion.observe(image, scan);
+                            } catch (RuntimeException | LinkageError failure) {
+                                motion.disable();
+                                android.util.Log.w("IndoorLens", "Preview motion unavailable", failure);
+                                diagnostics.add("motion_error=" + failure.getClass().getSimpleName());
+                            }
+                            overlay.postInvalidateOnAnimation();
+                            if (!scan) return;
+                            var capturedMotion = motion.latest();
+                            Bitmap bitmap = CameraScanner.snapshot(image);
+                            try {
+                                worker.execute(() -> {
+                                    boolean handedOff = false;
+                                    try {
+                                        if (token != generation) return;
+                                        if (doorLibrary == null) doorLibrary = new DoorLibrary(this);
+                                        if (scanner == null) scanner = new CameraScanner(this, doorLibrary, diagnostics::add);
+                                        handedOff = true;
+                                        boolean focusThisFrame = focused && doorRequest == command;
+                                        if (focusThisFrame && analyzedRequest != command) {
+                                            analyzedRequest = command;
+                                            requestFrames = 0;
+                                            lastSearchFallback = 0;
+                                            signProcessed = false;
+                                        }
+                                        boolean fallbackDoor = focusThisFrame && ++requestFrames >= 2
+                                            && (lastSearchFallback == 0 || capturedAt - lastSearchFallback >= 1250)
+                                            && capturedAt + 850 < command.deadline();
+                                        if (fallbackDoor) lastSearchFallback = capturedAt;
+                                        scanner.analyze(bitmap, capturedAt, motion, capturedMotion,
+                                            focusThisFrame, fallbackDoor,
+                                            () -> focusThisFrame && command.sign() && !signProcessed && doorRequest == command
+                                                && SystemClock.elapsedRealtime() <= command.deadline(),
+                                            (result, labelsPending) -> runOnUiThread(() -> {
+                                                if (token != generation || (focusThisFrame && doorRequest != command)) return;
+                                                render(result, labelsPending, focusThisFrame, capturedMotion, capturedAt);
+                                                if (focusThisFrame && doorRequest == command && !command.sign()) {
+                                                    replyIfDoorFound(command);
+                                                }
+                                            }), sign -> {
+                                                signProcessed = true;
+                                                runOnUiThread(() -> {
+                                                    if (token == generation && doorRequest == command) {
+                                                        if (sign.isEmpty()) {
+                                                            finishDoorRequest(command, "unreadable",
+                                                                "Couldn't read the door sign. Try moving closer and aiming at the sign.");
+                                                        } else {
+                                                            finishDoorRequest(command, "text", "Text near the door reads " + sign + ".");
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                    } catch (Exception failure) {
+                                        diagnostics.add("scan_error=" + failure.getClass().getSimpleName());
+                                        reportScanFailure(token, failure);
+                                    } finally {
+                                        if (!handedOff) bitmap.recycle();
+                                        analyzing.set(false);
+                                    }
+                                });
+                            } catch (java.util.concurrent.RejectedExecutionException closing) {
+                                bitmap.recycle();
+                                analyzing.set(false);
+                            }
+                        } catch (Exception failure) {
+                            analyzing.set(false);
+                            diagnostics.add("frame_error=" + failure.getClass().getSimpleName());
+                            reportScanFailure(token, failure);
                         } finally {
                             image.close();
                         }
@@ -180,6 +332,7 @@ public final class MainActivity extends ComponentActivity {
                         .setViewPort(viewport).addUseCase(previewCase).addUseCase(analysis).build());
                 } catch (Exception e) {
                     android.util.Log.e("IndoorLens", "Camera could not start", e);
+                    diagnostics.add("camera_start_error=" + e.getClass().getSimpleName());
                     cameraError("Camera unavailable. Try again.");
                 }
             }, getMainExecutorCompat());
@@ -190,6 +343,13 @@ public final class MainActivity extends ComponentActivity {
         return androidx.core.content.ContextCompat.getMainExecutor(this);
     }
 
+    private void reportScanFailure(int token, Exception failure) {
+        android.util.Log.e("IndoorLens", "Camera analysis failed", failure);
+        runOnUiThread(() -> {
+            if (token == generation) cameraError("Scan failed. Try starting the camera again.");
+        });
+    }
+
     private void cameraError(String message) {
         requested = false;
         stopCamera();
@@ -197,10 +357,20 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void stopCamera() {
+        doorRequest = null;
+        doorResponse = "";
+        if (doorSpeech != null && speech != null) speech.stop();
+        doorSpeech = null;
+        overlay.removeCallbacks(doorTimeout);
         if (active) {
+            if (scanSession != null) scanSession.add("camera_paused");
             ++generation;
             active = false;
             if (analysis != null) analysis.clearAnalyzer();
+            var motion = previewMotion;
+            previewMotion = null;
+            doorIdentities.reset();
+            if (motion != null) previewWorker.execute(motion::close);
             if (provider != null) provider.unbindAll();
             analysis = null;
             provider = null;
@@ -217,29 +387,54 @@ public final class MainActivity extends ComponentActivity {
 
     private void showWaiting(String message) {
         scene = null;
+        sceneMotion = null;
+        spokenDoors = Collections.emptyList();
         overlay.removeCallbacks(expire);
         overlay.update(null, Collections.emptyList(), Collections.emptySet());
         headline.setText(active ? "Scanning" : "Ready to scan");
         objects.setText(message);
-        text.setText("Sign text appears here");
-        text.setTextColor(MUTED);
-        read.setEnabled(false);
+        showDoorStatus();
+        read.setEnabled(active);
+        findDoor.setEnabled(active);
+        readSign.setEnabled(active);
+        howFar.setEnabled(active);
     }
 
-    private void render(Findings.Scene result, boolean textPending) {
-        // Keep readable text steady while refreshing an otherwise similar result.
-        if (textPending && scene != null && !scene.text().isEmpty()
-                && sameVisibleObjects(scene, result)) return;
+    private void render(Findings.Scene result, boolean labelsPending, boolean focused,
+                        PreviewMotion.Sample capturedMotion, long capturedAt) {
         scene = result;
+        sceneCapturedAt = capturedAt;
+        sceneMotion = capturedMotion;
         displayedAt = SystemClock.elapsedRealtime();
         var near = Findings.nearbyText(result);
-        var numberedDoors = Findings.numberedDoors(result, near);
+        var motion = previewMotion;
+        var numberedDoors = doorIdentities.update(result, near, capturedAt, !labelsPending && !focused, capturedMotion,
+            (box, from, to) -> from.equals(to) ? box : motion == null ? null : motion.projectTracked(box, from, to),
+            (box, from, to) -> motion == null ? null : motion.projectForReacquisition(box, from, to));
+        spokenDoors = numberedDoors;
+        if (!labelsPending && scanSession != null) {
+            var projected = motion == null ? capturedMotion : motion.latest();
+            var doorNumbers = new ArrayList<Integer>();
+            long confirmedSigns = 0;
+            for (var door : numberedDoors) {
+                if (door.number() > 0) doorNumbers.add(door.number());
+                if (!door.sign().isEmpty()) confirmedSigns++;
+            }
+            scanSession.add("scan=" + capturedAt + " shown=" + result.objects().size()
+                + " held=" + result.objects().stream().filter(Findings.ObjectHit::held).count()
+                + " tentative=" + result.objects().stream().filter(Findings.ObjectHit::tentative).count()
+                + " door_numbers=" + doorNumbers + " confirmed_signs=" + confirmedSigns
+                + " unnumbered_doors=" + (numberedDoors.size() - doorNumbers.size())
+                + " motion_segment=" + capturedMotion.segment()
+                + " preview_steps=" + (projected.sequence() - capturedMotion.sequence())
+                + " motion_continuous=" + (projected.segment() == capturedMotion.segment()));
+        }
         overlay.update(result, numberedDoors, near.keySet());
         overlay.removeCallbacks(expire);
-        overlay.postDelayed(expire, 5500);
-        long doors = result.objects().stream().filter(hit -> hit.isDoor() && !hit.held() && !hit.tentative()).count();
-        long possibleDoors = result.objects().stream().filter(Findings.ObjectHit::tentative).count();
-        long heldDoors = result.objects().stream().filter(Findings.ObjectHit::held).count();
+        overlay.postDelayed(expire, RESULT_TIMEOUT_MS);
+        long doors = numberedDoors.stream().filter(door -> !door.hit().held() && !door.hit().tentative()).count();
+        long possibleDoors = numberedDoors.stream().filter(door -> !door.hit().held() && door.hit().tentative()).count();
+        long heldDoors = numberedDoors.stream().filter(door -> door.hit().held()).count();
         var labels = Findings.otherObjectCounts(result);
         String possibleLabel = possibleDoors == 1 ? "Possible door" : possibleDoors + " possible doors";
         if (doors > 0 && possibleDoors > 0) labels.add(0, possibleLabel);
@@ -250,48 +445,222 @@ public final class MainActivity extends ComponentActivity {
             : !result.objectsOk() ? "Object scan unavailable"
             : empty ? (result.text().isEmpty() ? "No objects detected" : "Text detected")
             : "Objects detected");
-        objects.setText(labels.isEmpty() ? (empty ? "Aim steadily and include the whole doorway." : "Keep the sign in view to read it.")
+        objects.setText(labels.isEmpty() ? (empty ? "Aim steadily and include the whole doorway." : "Tap a door to save a label or add an angle.")
             : String.join("  ·  ", labels));
-        var textLines = new ArrayList<String>();
-        for (var door : numberedDoors) {
-            if (!door.sign().isEmpty()) textLines.add(door.name() + ": " + door.sign());
-        }
-        String sceneText = Findings.readText(result.text(), near, null);
-        if (!sceneText.isEmpty()) textLines.add("Text in view: " + sceneText);
-        String textResult = String.join("\n", textLines);
-        text.setText(textPending ? "Reading text…" : textResult.isEmpty()
-            ? (result.ocrOk() ? "No readable text" : "Text scan unavailable") : textResult);
-        text.setTextColor(textResult.isEmpty() ? MUTED : AMBER);
-        read.setEnabled(!empty || !textResult.isEmpty());
-    }
-
-    private static boolean sameVisibleObjects(Findings.Scene previous, Findings.Scene current) {
-        if (previous.objects().size() != current.objects().size()) return false;
-        var unmatched = new ArrayList<>(previous.objects());
-        for (var object : current.objects()) {
-            int match = -1;
-            for (int i = 0; i < unmatched.size(); i++) {
-                var last = unmatched.get(i);
-                if (last.label().equals(object.label()) && last.held() == object.held()
-                        && last.tentative() == object.tentative() && last.box().iou(object.box()) >= .75f) {
-                    match = i;
-                    break;
-                }
-            }
-            if (match < 0) return false;
-            unmatched.remove(match);
-        }
-        return true;
     }
 
     private void speak() {
-        if (scene == null || SystemClock.elapsedRealtime() - displayedAt > 5500) return;
+        doorSpeech = null;
+        String summary = scanSummary();
+        if (!speak(summary, "scan")) Toast.makeText(this, summary, Toast.LENGTH_LONG).show();
+    }
+
+    private boolean speak(String summary, String utteranceId) {
         if (!speechReady) {
-            Toast.makeText(this, "Install an offline English voice to read results aloud.", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        return speech.speak(summary, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.SUCCESS;
+    }
+
+    private void requestDoor(boolean sign) {
+        if (!active || doorRequest != null) return;
+        long now = SystemClock.elapsedRealtime();
+        var command = new DoorRequest(sign, now, now + (sign ? SIGN_TIMEOUT_MS : FIND_TIMEOUT_MS));
+        doorResponse = "";
+        searchCandidate = null;
+        doorRequest = command;
+        if (scanSession != null) scanSession.add("door_action=" + command.action() + " stage=requested");
+        showDoorStatus();
+        overlay.postDelayed(doorTimeout, command.deadline() - now);
+    }
+
+    private void requestDistance() {
+        if (!active || doorRequest != null) return;
+        distanceRequestedAt = SystemClock.elapsedRealtime();
+        if (scanSession != null) scanSession.add("door_action=distance stage=requested");
+        // Release CameraX before the short ARCore session takes the rear camera.
+        stopCamera();
+        distance.launch(new Intent(this, DistanceActivity.class));
+    }
+
+    private void replyIfDoorFound(DoorRequest command) {
+        if (scene == null || sceneCapturedAt < command.startedAt()) return;
+        var confirmed = DoorSearch.visibleDoors(spokenDoors, overlay::visibleBox, false);
+        if (!confirmed.isEmpty()) {
+            finishDoorRequest(command, "confirmed", DoorSearch.describe(confirmed));
             return;
         }
-        String summary = Findings.spokenSummary(scene);
-        if (!summary.isEmpty()) speech.speak(summary, TextToSpeech.QUEUE_FLUSH, null, "scan");
+        var visible = DoorSearch.visibleDoors(spokenDoors, overlay::visibleBox, true);
+        var candidate = visible.isEmpty() ? null : visible.get(0);
+        var motion = previewMotion;
+        searchCandidate = DoorSearch.Candidate.observe(searchCandidate, candidate == null ? null : candidate.door(),
+            sceneMotion, sceneCapturedAt, (box, from, to) -> motion == null ? null : motion.project(box, from, to));
+        if (candidate != null && searchCandidate.repeated() && sceneCapturedAt - command.startedAt() >= 1450) {
+            finishDoorRequest(command, "possible", DoorSearch.describe(List.of(candidate)));
+        }
+    }
+
+    private void onDoorTimeout() {
+        var command = doorRequest;
+        if (command == null) return;
+        if (command.sign()) {
+            finishDoorRequest(command, "timeout", "Couldn't read the door sign. Center a door and try again.");
+            return;
+        }
+        var visible = sessionDoorCandidates(command);
+        if (visible.isEmpty()) {
+            finishDoorRequest(command, "no_door", "No clear door yet. Try a slow sweep.");
+        } else {
+            finishDoorRequest(command, visible.get(0).door().hit().tentative() ? "possible" : "confirmed",
+                DoorSearch.describe(visible));
+        }
+    }
+
+    private List<DoorSearch.VisibleDoor> sessionDoorCandidates(DoorRequest command) {
+        if (scene == null || sceneCapturedAt < command.startedAt()
+                || SystemClock.elapsedRealtime() - sceneCapturedAt > 2000) return List.of();
+        return DoorSearch.visibleDoors(spokenDoors, overlay::visibleBox, true);
+    }
+
+    private void finishDoorRequest(DoorRequest command, String outcome, String response) {
+        if (doorRequest != command) return;
+        doorRequest = null;
+        overlay.removeCallbacks(doorTimeout);
+        doorResponse = response;
+        showDoorStatus();
+        String utteranceId = command.action() + "_" + command.startedAt();
+        if (scanSession != null) doorSpeech = new DoorSpeech(utteranceId, command, scanSession);
+        boolean queued = speak(response, utteranceId);
+        if (!queued) Toast.makeText(this, response, Toast.LENGTH_LONG).show();
+        if (scanSession != null) scanSession.add("door_action=" + command.action() + " outcome=" + outcome
+            + " response_ms=" + (SystemClock.elapsedRealtime() - command.startedAt()) + " speech_queued=" + queued);
+    }
+
+    private void showDoorStatus() {
+        var command = doorRequest;
+        text.setText(command != null ? (command.sign() ? "Center the door. Checking its sign…" : "Looking for a door…")
+            : doorResponse.isEmpty() ? "Center a door to read its sign." : doorResponse);
+        text.setTextColor(doorResponse.isEmpty() ? MUTED : AMBER);
+    }
+
+    private String scanSummary() {
+        if (scene == null) {
+            return active ? objects.getText().toString() : "Camera paused. " + objects.getText();
+        }
+        if (SystemClock.elapsedRealtime() - displayedAt > RESULT_TIMEOUT_MS) {
+            return "Waiting for a fresh scan.";
+        }
+        return Findings.spokenObjects(scene, spokenDoors, overlay::visibleBox);
+    }
+
+    private void shareScanLogs() {
+        if (scanSession == null) return;
+        String report = "Indoor Lens camera scan diagnostics (up to 500 recent events)\n"
+            + scanSession.log().snapshot();
+        try {
+            var folder = new java.io.File(getCacheDir(), "scan-logs");
+            if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException("Cannot create log cache");
+            var file = java.io.File.createTempFile("indoor-lens-scan-", ".txt", folder);
+            try (var output = new java.io.FileOutputStream(file)) {
+                output.write(report.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            var uri = androidx.core.content.FileProvider.getUriForFile(this, getPackageName() + ".arlogs", file);
+            var share = new Intent(Intent.ACTION_SEND).setType("text/plain");
+            share.putExtra(Intent.EXTRA_STREAM, uri);
+            share.setClipData(android.content.ClipData.newRawUri("Indoor Lens scan logs", uri));
+            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share, "Share scan logs"));
+        } catch (java.io.IOException | IllegalArgumentException | android.content.ActivityNotFoundException error) {
+            android.util.Log.w("IndoorLens", "Could not share scan log", error);
+            Toast.makeText(this, "Could not share the scan log.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void labelDoor(Findings.ObjectHit door) {
+        if (!active || scene == null || SystemClock.elapsedRealtime() - displayedAt > 2500) return;
+        int token = generation;
+        worker.execute(() -> {
+            Bitmap sample = null;
+            try {
+                if (scanner == null || token != generation) return;
+                sample = scanner.captureDoor(door);
+                var labels = doorLibrary.labels();
+                Bitmap snapshot = sample;
+                runOnUiThread(() -> {
+                    if (isDestroyed() || token != generation) { snapshot.recycle(); return; }
+                    showLabelChoices(snapshot, labels);
+                });
+            } catch (Exception e) {
+                if (sample != null) sample.recycle();
+                runOnUiThread(() -> Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void showLabelChoices(Bitmap sample, List<DoorLibrary.Label> labels) {
+        var choices = new ArrayList<String>();
+        choices.add("Create a new door label");
+        for (var label : labels) choices.add(label.name() + " · " + label.samples() + " samples");
+        var selection = new AlertDialog.Builder(this).setTitle("Save this door")
+            .setItems(choices.toArray(new String[0]), (dialog, index) ->
+                showSampleDialog(sample.copy(Bitmap.Config.ARGB_8888, false), index == 0 ? null : labels.get(index - 1)))
+            .setNegativeButton("Cancel", null).create();
+        selection.setOnDismissListener(dialog -> sample.recycle());
+        selection.show();
+    }
+
+    private void showSampleDialog(Bitmap sample, DoorLibrary.Label existing) {
+        var content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(8));
+        var photo = new ImageView(this);
+        photo.setImageBitmap(sample);
+        photo.setAdjustViewBounds(true);
+        photo.setMaxHeight(dp(220));
+        content.addView(photo);
+        var name = new EditText(this);
+        name.setSingleLine(true);
+        name.setHint("Cabin 1 door");
+        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(80)});
+        if (existing == null) content.addView(name);
+        var help = new TextView(this);
+        help.setText("Check the selected door. Add another angle by tapping the door again.");
+        content.addView(help);
+        var dialog = new AlertDialog.Builder(this)
+            .setTitle(existing == null ? "Name this door" : "Add angle · " + existing.name())
+            .setView(content).setPositiveButton("Save sample", null).setNegativeButton("Cancel", null).create();
+        dialog.setOnDismissListener(d -> { photo.setImageDrawable(null); sample.recycle(); });
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String label = existing == null ? name.getText().toString().trim() : existing.name();
+            if (label.isEmpty()) { name.setError("Enter a door name"); return; }
+            Bitmap copy = sample.copy(Bitmap.Config.ARGB_8888, false);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            dialog.setCancelable(false);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+            worker.execute(() -> {
+                String error = null;
+                try {
+                    doorLibrary.save(copy, existing == null ? null : existing.id(), label);
+                    if(scanner!=null)scanner.samplesChanged();
+                }
+                catch (Exception e) { error = e.getMessage(); }
+                finally { copy.recycle(); }
+                String failure = error;
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    if (failure == null) {
+                        dialog.dismiss();
+                        Toast.makeText(this, "Sample saved for " + label, Toast.LENGTH_SHORT).show();
+                    } else {
+                        help.setText(failure);
+                        dialog.setCancelable(true);
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                    }
+                });
+            });
+        }));
+        dialog.show();
     }
 
     private void buildScreen() {
@@ -312,22 +681,28 @@ public final class MainActivity extends ComponentActivity {
         var header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         var title = label("Indoor Lens", 23, INK, true);
-        androidx.core.view.ViewCompat.setAccessibilityHeading(title, true);
+        ViewCompat.setAccessibilityHeading(title, true);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         badge = label("○  PAUSED", 11, MUTED, true);
         badge.setPadding(dp(10), dp(6), dp(10), dp(6));
         badge.setBackground(surface(CARD, 20));
+        badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         header.addView(badge);
+        shareLogs = button("Share scan logs", CARD, MINT);
+        shareLogs.setTextSize(12);
+        shareLogs.setOnClickListener(v -> shareScanLogs());
+        shareLogs.setEnabled(false);
+        header.addView(shareLogs);
         root.addView(header);
         gap(root, 7);
 
         var viewport = new FrameLayout(this);
         viewport.setBackground(surface(0xff080e0c, 10));
         viewport.setClipToOutline(true);
+        viewport.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         preview = new PreviewView(this);
         preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
         preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
-        preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         viewport.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         overlay = new ScannerOverlay();
         viewport.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
@@ -338,9 +713,23 @@ public final class MainActivity extends ComponentActivity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(10), dp(5), dp(10), dp(5));
         card.setBackground(surface(CARD, 10));
+        card.setFocusable(true);
+        ViewCompat.setScreenReaderFocusable(card, true);
+        card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        // Build the summary on request so camera updates don't push repeated speech.
+        ViewCompat.setAccessibilityDelegate(card, new AccessibilityDelegateCompat() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfoCompat info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                String status = doorRequest != null || !doorResponse.isEmpty() ? text.getText().toString() + " " : "";
+                info.setContentDescription(status + scanSummary());
+            }
+        });
         headline = label("", 18, INK, true);
         objects = label("", 13, MUTED, false);
         text = label("", 13, AMBER, false);
+        headline.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        objects.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         // Reserve result space so the camera viewport and overlay stay aligned as text changes.
         headline.setSingleLine(true);
         headline.setEllipsize(TextUtils.TruncateAt.END);
@@ -356,13 +745,27 @@ public final class MainActivity extends ComponentActivity {
 
         var controls = new LinearLayout(this);
         camera = button(hasCamera() ? "Start camera" : "Allow camera", CARD, INK);
-        read = button("Read aloud", MINT, BG);
+        read = button("Read results aloud", MINT, BG);
         controls.addView(camera, new LinearLayout.LayoutParams(0, -2, 1));
         controls.addView(new Space(this), new LinearLayout.LayoutParams(dp(8), 1));
         controls.addView(read, new LinearLayout.LayoutParams(0, -2, 1));
         camera.setOnClickListener(v -> toggleCamera());
         read.setOnClickListener(v -> speak());
         root.addView(controls);
+        var doorControls = new LinearLayout(this);
+        findDoor = button("Find a door", MINT, BG);
+        readSign = button("Read door sign", CARD, INK);
+        howFar = button("How far?", CARD, INK);
+        howFar.setContentDescription("How far is the door?");
+        doorControls.addView(findDoor, new LinearLayout.LayoutParams(0, -2, 1));
+        doorControls.addView(new Space(this), new LinearLayout.LayoutParams(dp(8), 1));
+        doorControls.addView(readSign, new LinearLayout.LayoutParams(0, -2, 1));
+        doorControls.addView(new Space(this), new LinearLayout.LayoutParams(dp(8), 1));
+        doorControls.addView(howFar, new LinearLayout.LayoutParams(0, -2, 1));
+        findDoor.setOnClickListener(v -> requestDoor(false));
+        readSign.setOnClickListener(v -> requestDoor(true));
+        howFar.setOnClickListener(v -> requestDistance());
+        root.addView(doorControls);
         showWaiting("Point the camera at a doorway or sign.");
     }
 
@@ -402,7 +805,9 @@ public final class MainActivity extends ComponentActivity {
         private final TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         private Findings.Scene result;
         private List<Findings.NumberedDoor> numberedDoors;
+        private Set<Findings.ObjectHit> shownDoors;
         private Set<Findings.TextHit> signs;
+        private final java.util.Map<RectF, Findings.ObjectHit> tapTargets = new java.util.LinkedHashMap<>();
         ScannerOverlay() {
             super(MainActivity.this);
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -411,11 +816,39 @@ public final class MainActivity extends ComponentActivity {
         void update(Findings.Scene scene, List<Findings.NumberedDoor> doors, Set<Findings.TextHit> matchedSigns) {
             result = scene;
             numberedDoors = doors;
+            shownDoors = new java.util.HashSet<>();
+            for (var door : doors) shownDoors.add(door.hit());
             signs = matchedSigns;
             invalidate();
         }
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) return true;
+            if (event.getAction() != MotionEvent.ACTION_UP) return true;
+            performClick();
+            for (var target : tapTargets.entrySet()) {
+                if (target.getKey().contains(event.getX(), event.getY())) {
+                    labelDoor(target.getValue());
+                    return true;
+                }
+            }
+            if (numberedDoors == null) return true;
+            var candidates = new ArrayList<Findings.ObjectHit>();
+            for (var door : numberedDoors) {
+                var b = visibleBox(door.hit());
+                if (b == null) continue;
+                if (!door.hit().held() && new RectF(b.left()*getWidth(), b.top()*getHeight(),
+                        b.right()*getWidth(), b.bottom()*getHeight()).contains(event.getX(), event.getY())) {
+                    candidates.add(door.hit());
+                }
+            }
+            if (candidates.size() == 1) labelDoor(candidates.get(0));
+            return true;
+        }
+        @Override public boolean performClick() { super.performClick(); return true; }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            tapTargets.clear();
             float w = getWidth(), h = getHeight();
             paint.setColor(0xaab5c8bf);
             paint.setStrokeWidth(dp(1));
@@ -426,7 +859,9 @@ public final class MainActivity extends ComponentActivity {
             }
             if (result == null) return;
             for (var hit : result.objects()) {
-                var box = hit.box();
+                if (hit.isDoor() && !shownDoors.contains(hit)) continue;
+                var box = visibleBox(hit);
+                if (box == null) continue;
                 float left = box.left() * w, top = box.top() * h, right = box.right() * w, bottom = box.bottom() * h;
                 paint.setColor(hit.held() ? 0x997fa996 : hit.isDoor() ? MINT : 0xffc2d6ff);
                 float length = Math.min(dp(12), Math.min(right - left, bottom - top) / 3);
@@ -438,7 +873,8 @@ public final class MainActivity extends ComponentActivity {
             paint.setColor(AMBER);
             paint.setStyle(Paint.Style.STROKE);
             for (var sign : signs) {
-                var box = sign.box();
+                var box = visibleBox(sign.box());
+                if (box == null) continue;
                 canvas.drawRect(box.left() * w, box.top() * h, box.right() * w, box.bottom() * h, paint);
             }
             paint.setStyle(Paint.Style.FILL);
@@ -454,6 +890,20 @@ public final class MainActivity extends ComponentActivity {
             paint.clearShadowLayer();
         }
 
+        private Findings.Box visibleBox(Findings.Box box) {
+            return visibleBox(box,false);
+        }
+
+        private Findings.Box visibleBox(Findings.ObjectHit hit) {
+            return visibleBox(hit.box(),hit.held());
+        }
+
+        private Findings.Box visibleBox(Findings.Box box,boolean held) {
+            if (previewMotion == null || sceneMotion == null) return box;
+            var projected = previewMotion.projectVisible(box, sceneMotion, held);
+            return projected != null && projected.width() > .01f && projected.height() > .01f ? projected : null;
+        }
+
         private void drawCorner(Canvas canvas, float x, float y, float dx, float dy) {
             canvas.drawLine(x, y, x + dx, y, paint);
             canvas.drawLine(x, y, x, y + dy, paint);
@@ -466,14 +916,21 @@ public final class MainActivity extends ComponentActivity {
                 TextUtils.TruncateAt.END).toString();
             float width = paint.measureText(label) + 2 * padding;
             float height = paint.descent() - paint.ascent() + 2 * padding;
-            float x = Math.max(0, Math.min(hit.box().left() * w, w - width));
-            float top = hit.box().top() * h;
-            float[] positions = {top - height, top, hit.box().bottom() * h};
+            var box = visibleBox(hit);
+            if (box == null) return;
+            float x = Math.max(0, Math.min(box.left() * w, w - width));
+            float top = box.top() * h;
+            float[] positions = {top - height, top, box.bottom() * h};
             for (float y : positions) {
                 if (y < 0 || y + height > h || width > w) continue;
                 var bounds = new RectF(x, y, x + width, y + height);
                 if (occupied.stream().anyMatch(used -> RectF.intersects(used, bounds))) continue;
                 occupied.add(bounds);
+                if (hit.isDoor() && !hit.held()) {
+                    var touch = new RectF(bounds);
+                    touch.inset(-dp(5), -dp(9));
+                    tapTargets.put(touch, hit);
+                }
                 paint.setColor(hit.held() ? MUTED : hit.isDoor() ? MINT : 0xffe2ebff);
                 canvas.drawText(label, x + padding, y + padding - paint.ascent(), paint);
                 break;
